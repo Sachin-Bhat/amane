@@ -10,6 +10,8 @@ use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::operation::{self, Operation};
 use libpulse_binding::volume::{ChannelVolumes, Volume};
 
+use super::AudioDevice;
+
 #[derive(Clone, Copy)]
 pub enum Device {
     // speakers or headphones
@@ -29,17 +31,53 @@ impl Device {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub struct Level {
-    // 0 to 100
+    // Percent relative to PulseAudio's normal level, which can exceed 100.
     pub volume: u8,
 
     pub muted: bool,
 }
 
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct DeviceState {
+    pub devices: Vec<AudioDevice>,
+    pub selected: Option<String>,
+    pub level: Level,
+}
+
+impl DeviceState {
+    fn observe(
+        &mut self,
+        name: Option<&str>,
+        description: Option<&str>,
+        port: Option<&str>,
+        level: Level,
+        selectable: bool,
+    ) {
+        let Some(name) = name else {
+            return;
+        };
+        if self.selected.as_deref() == Some(name) {
+            self.level = level;
+        }
+        if selectable {
+            self.devices.push(AudioDevice {
+                name: name.into(),
+                description: description
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or(name)
+                    .into(),
+                port: port.filter(|text| !text.is_empty()).map(str::to_owned),
+            });
+        }
+    }
+}
+
 // what pulse reports for a default device, before converting to percent
 #[derive(Clone, Copy)]
 struct Levels {
+    index: u32,
     volumes: ChannelVolumes,
     muted: bool,
 }
@@ -72,51 +110,57 @@ fn with_connection<T: Default>(work: impl FnOnce(&mut Connection) -> T) -> T {
     })
 }
 
-pub fn read(device: Device) -> Level {
-    with_connection(|connection| {
-        let Some(levels) = connection.levels(device) else {
-            return Level::default();
-        };
-
-        Level {
-            volume: percent(levels.volumes.avg()),
-            muted: levels.muted,
-        }
-    })
+pub(super) fn snapshot() -> (DeviceState, DeviceState) {
+    with_connection(Connection::snapshot)
 }
 
 pub fn set_volume(device: Device, volume: u8) {
     with_connection(|connection| {
-        let Some(levels) = connection.levels(device) else {
+        if let Some(current) = connection.levels(device) {
+            connection.set_volume(device, current, volume);
+        }
+    });
+}
+
+pub fn clear_volume_boost(device: Device) {
+    with_connection(|connection| {
+        if let Some(current) = connection.levels(device)
+            && current.volumes.avg() > Volume::NORMAL
+        {
+            connection.set_volume(device, current, 100);
+        }
+    });
+}
+
+pub fn toggle_mute(device: Device) {
+    with_connection(|connection| {
+        let Some(current) = connection.levels(device) else {
             return;
         };
-
-        // every channel gets the same level, like a single volume slider does
-        let mut volumes = levels.volumes;
-        let channels = volumes.len();
-
-        volumes.set(channels, level(volume));
-
         let mut introspect = connection.context.introspect();
 
         let operation = match device {
-            Device::Output => introspect.set_sink_volume_by_name(device.name(), &volumes, None),
-            Device::Input => introspect.set_source_volume_by_name(device.name(), &volumes, None),
+            Device::Output => {
+                introspect.set_sink_mute_by_index(current.index, !current.muted, None)
+            }
+            Device::Input => {
+                introspect.set_source_mute_by_index(current.index, !current.muted, None)
+            }
         };
 
         connection.wait(operation);
     });
 }
 
-pub fn set_muted(device: Device, muted: bool) {
+pub fn set_default(device: Device, name: &str) {
+    if name.is_empty() || name.contains('\0') {
+        return;
+    }
     with_connection(|connection| {
-        let mut introspect = connection.context.introspect();
-
         let operation = match device {
-            Device::Output => introspect.set_sink_mute_by_name(device.name(), muted, None),
-            Device::Input => introspect.set_source_mute_by_name(device.name(), muted, None),
+            Device::Output => connection.context.set_default_sink(name, |_| {}),
+            Device::Input => connection.context.set_default_source(name, |_| {}),
         };
-
         connection.wait(operation);
     });
 }
@@ -124,12 +168,13 @@ pub fn set_muted(device: Device, muted: bool) {
 /*
  * calls changed after every change to an output, an input or the
  * default choice, and never returns; it keeps its own
- * connection, so changed can still use read()
+ * connection, so changed can still query the device state
  */
 pub fn watch(mut changed: impl FnMut()) {
     loop {
         if let Some(connection) = Connection::open() {
             follow(connection, &mut changed);
+            changed();
         }
 
         // the sound server is down or restarting, so it is tried again after a pause
@@ -193,6 +238,57 @@ impl Connection {
         }
     }
 
+    fn snapshot(&mut self) -> (DeviceState, DeviceState) {
+        let output = Rc::new(RefCell::new(DeviceState::default()));
+        let input = Rc::new(RefCell::new(DeviceState::default()));
+        let introspect = self.context.introspect();
+
+        let sink = Rc::clone(&output);
+        let source = Rc::clone(&input);
+        self.wait(introspect.get_server_info(move |info| {
+            sink.borrow_mut().selected = info.default_sink_name.as_deref().map(str::to_owned);
+            source.borrow_mut().selected = info.default_source_name.as_deref().map(str::to_owned);
+        }));
+
+        let sink = Rc::clone(&output);
+        self.wait(introspect.get_sink_info_list(move |result| {
+            if let ListResult::Item(info) = result {
+                sink.borrow_mut().observe(
+                    info.name.as_deref(),
+                    info.description.as_deref(),
+                    info.active_port
+                        .as_ref()
+                        .and_then(|port| port.description.as_deref()),
+                    Level {
+                        volume: percent(info.volume.avg()),
+                        muted: info.mute,
+                    },
+                    true,
+                );
+            }
+        }));
+
+        let source = Rc::clone(&input);
+        self.wait(introspect.get_source_info_list(move |result| {
+            if let ListResult::Item(info) = result {
+                source.borrow_mut().observe(
+                    info.name.as_deref(),
+                    info.description.as_deref(),
+                    info.active_port
+                        .as_ref()
+                        .and_then(|port| port.description.as_deref()),
+                    Level {
+                        volume: percent(info.volume.avg()),
+                        muted: info.mute,
+                    },
+                    info.monitor_of_sink.is_none(),
+                );
+            }
+        }));
+
+        (output.take(), input.take())
+    }
+
     // none when there is no such device at all
     fn levels(&mut self, device: Device) -> Option<Levels> {
         let found = Rc::new(Cell::new(None));
@@ -209,6 +305,7 @@ impl Connection {
                     };
 
                     slot.set(Some(Levels {
+                        index: sink.index,
                         volumes: sink.volume,
                         muted: sink.mute,
                     }));
@@ -224,6 +321,7 @@ impl Connection {
                     };
 
                     slot.set(Some(Levels {
+                        index: source.index,
                         volumes: source.volume,
                         muted: source.mute,
                     }));
@@ -234,6 +332,17 @@ impl Connection {
         }
 
         found.take()
+    }
+
+    fn set_volume(&mut self, device: Device, current: Levels, volume: u8) {
+        let mut volumes = current.volumes;
+        volumes.set(volumes.len(), level(volume));
+        let mut introspect = self.context.introspect();
+        let operation = match device {
+            Device::Output => introspect.set_sink_volume_by_index(current.index, &volumes, None),
+            Device::Input => introspect.set_source_volume_by_index(current.index, &volumes, None),
+        };
+        self.wait(operation);
     }
 
     // blocks until pulse has answered
@@ -264,7 +373,44 @@ fn percent(volume: Volume) -> u8 {
 
     let rounded = (level * 100 + normal / 2) / normal;
 
-    rounded.min(100) as u8
+    rounded.min(u64::from(u8::MAX)) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_levels_report_gain_above_normal() {
+        for value in [0, 21, 100, 125, 150, 200] {
+            assert_eq!(percent(level(value)), value);
+        }
+    }
+
+    #[test]
+    fn default_monitor_stays_readable_but_is_not_a_microphone_choice() {
+        let mut input = DeviceState {
+            selected: Some("monitor".into()),
+            ..DeviceState::default()
+        };
+        let level = Level {
+            volume: 30,
+            muted: true,
+        };
+        input.observe(Some("monitor"), None, None, level, false);
+        input.observe(
+            Some("mic"),
+            Some("USB microphone"),
+            None,
+            Level::default(),
+            true,
+        );
+
+        assert_eq!(input.level.volume, 30);
+        assert!(input.level.muted);
+        assert_eq!(input.devices.len(), 1);
+        assert_eq!(input.devices[0].name, "mic");
+    }
 }
 
 fn level(percent: u8) -> Volume {
