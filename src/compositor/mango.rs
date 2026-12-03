@@ -59,7 +59,9 @@ fn focus(id: i64, mut request: impl FnMut(&str) -> Option<String>) -> Option<()>
         return None;
     }
 
-    succeeded(&request(&format!("dispatch viewcrossmon,{index},{selector}"))?)?;
+    succeeded(&request(&format!(
+        "dispatch viewcrossmon,{index},{selector}"
+    ))?)?;
 
     Some(())
 }
